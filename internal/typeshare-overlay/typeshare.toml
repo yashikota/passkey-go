@@ -1,0 +1,20 @@
+[go]
+package = "generated"
+uppercase_acronyms = [
+  "AAGUID",
+  "BLE",
+  "CBOR",
+  "COSE",
+  "CTAP",
+  "ES",
+  "HID",
+  "ID",
+  "JSON",
+  "NFC",
+  "PRF",
+  "RP",
+  "U2F",
+  "URL",
+  "USB",
+]
+no_pointer_slice = false
