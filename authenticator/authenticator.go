@@ -124,8 +124,9 @@ func (a *Authenticator) MakeCredential(ctx context.Context, req types.MakeCreden
 	if req.RP.ID == nil || *req.RP.ID == "" {
 		return nil, types.NewCTAP2Error(types.CTAP2ErrInvalidParameter, "rp id is required")
 	}
-	if !supportsES256(req.PubKeyCredParams) {
-		return nil, types.NewCTAP2Error(types.CTAP2ErrUnsupportedAlg, "only ES256 is supported")
+	alg, ok := selectAlgorithm(req.PubKeyCredParams)
+	if !ok {
+		return nil, types.NewCTAP2Error(types.CTAP2ErrUnsupportedAlg, "no supported algorithm in pubKeyCredParams")
 	}
 	storeInfo, err := a.store.Info(ctx)
 	if err != nil {
@@ -163,11 +164,10 @@ func (a *Authenticator) MakeCredential(ctx context.Context, req types.MakeCreden
 	if req.Options.UserVerification && !check.UserVerified {
 		return nil, types.NewCTAP2Error(types.CTAP2ErrOperationDenied, "user verification required")
 	}
-	key, privateDER, cosePublic, err := types.GenerateP256Key()
+	privateDER, cosePublic, err := generateKeyPair(alg)
 	if err != nil {
 		return nil, err
 	}
-	_ = key
 	credentialID, err := randomBytes(a.credentialIDLength)
 	if err != nil {
 		return nil, err
@@ -179,6 +179,7 @@ func (a *Authenticator) MakeCredential(ctx context.Context, req types.MakeCreden
 		User:         req.User,
 		PublicKey:    cosePublic,
 		PrivateKey:   privateDER,
+		Algorithm:    alg,
 		Discoverable: discoverable,
 		Transports:   append([]types.AuthenticatorTransport(nil), a.transports...),
 	}
@@ -296,11 +297,7 @@ func (a *Authenticator) assertionResponse(ctx context.Context, req types.GetAsse
 		flags |= types.FlagUserVerified
 	}
 	authData := types.NewAuthenticatorData(req.RPID, flags, passkey.SignCount).Bytes()
-	privateKey, err := types.ParseP256PrivateKey(passkey.PrivateKey)
-	if err != nil {
-		return nil, err
-	}
-	signature, err := types.SignES256(privateKey, authData, req.ClientDataHash)
+	signature, err := signWithKey(passkey.Algorithm, passkey.PrivateKey, authData, req.ClientDataHash)
 	if err != nil {
 		return nil, err
 	}
@@ -345,13 +342,55 @@ func (a *Authenticator) getAssertionExtensionOutputs(ext *types.GetAssertionExte
 	return &types.GetAssertionUnsignedExtensionOutputs{PRF: &types.AuthenticatorPRFGetOutputs{Results: values}}
 }
 
-func supportsES256(params []types.PublicKeyCredentialParameters) bool {
+// selectAlgorithm chooses the best supported algorithm from the credential parameters.
+// ES256 is preferred; EdDSA is accepted as a fallback. An empty list defaults to ES256.
+func selectAlgorithm(params []types.PublicKeyCredentialParameters) (types.COSEAlgorithmIdentifier, bool) {
+	if len(params) == 0 {
+		return types.COSEAlgES256, true
+	}
+	hasEdDSA := false
 	for _, p := range params {
-		if p.Type == types.PublicKeyCredentialTypePublicKey && p.Alg == types.COSEAlgES256 {
-			return true
+		if p.Type != types.PublicKeyCredentialTypePublicKey {
+			continue
+		}
+		if p.Alg == types.COSEAlgES256 {
+			return types.COSEAlgES256, true
+		}
+		if p.Alg == types.COSEAlgEdDSA {
+			hasEdDSA = true
 		}
 	}
-	return len(params) == 0
+	if hasEdDSA {
+		return types.COSEAlgEdDSA, true
+	}
+	return 0, false
+}
+
+func generateKeyPair(alg types.COSEAlgorithmIdentifier) (privateDER, cosePublic types.Bytes, err error) {
+	switch alg {
+	case types.COSEAlgEdDSA:
+		_, privateDER, cosePublic, err = types.GenerateEd25519Key()
+	default:
+		_, privateDER, cosePublic, err = types.GenerateP256Key()
+	}
+	return
+}
+
+func signWithKey(alg types.COSEAlgorithmIdentifier, privateDER, authData, clientDataHash []byte) (types.Bytes, error) {
+	switch alg {
+	case types.COSEAlgEdDSA:
+		key, err := types.ParseEd25519PrivateKey(privateDER)
+		if err != nil {
+			return nil, err
+		}
+		return types.SignEdDSA(key, authData, clientDataHash)
+	default:
+		key, err := types.ParseP256PrivateKey(privateDER)
+		if err != nil {
+			return nil, err
+		}
+		return types.SignES256(key, authData, clientDataHash)
+	}
 }
 
 func (a *Authenticator) verifyPinUVAuth(clientDataHash, pinAuth []byte, protocol *uint8) (bool, error) {

@@ -16,7 +16,7 @@ import (
 func TestRegisterThenAuthenticate(t *testing.T) {
 	ctx := context.Background()
 	auth := authenticator.New(types.EmptyAAGUID(), authenticator.NewMemoryStore(), authenticator.StaticUserValidation{})
-	c := New(auth)
+	c := New(NewCTAP2Backend(auth))
 	origin := mustURL(t, "https://login.example.com")
 	rpID := "example.com"
 	reg, err := c.Register(ctx, origin, types.CredentialCreationOptions{
@@ -60,7 +60,7 @@ func TestRegisterThenAuthenticate(t *testing.T) {
 }
 
 func TestRejectsInvalidRPID(t *testing.T) {
-	c := New(authenticator.New(types.EmptyAAGUID(), nil, nil))
+	c := New(NewCTAP2Backend(authenticator.New(types.EmptyAAGUID(), nil, nil)))
 	origin := mustURL(t, "https://login.example.com")
 	badRPID := "evil.com"
 	_, err := c.Register(context.Background(), origin, types.CredentialCreationOptions{
@@ -83,7 +83,7 @@ func TestRegisterUsesCustomClientDataHashAndPRFOutput(t *testing.T) {
 		authenticator.StaticUserValidation{},
 		authenticator.WithHmacSecret(authenticator.NewHmacSecretWithoutUV().EnableOnMakeCredential()),
 	)
-	c := New(auth)
+	c := New(NewCTAP2Backend(auth))
 	origin := mustURL(t, "https://example.com")
 	rpID := "example.com"
 	credProps := true
@@ -123,7 +123,7 @@ func TestRegisterResidentKeyPreferredUsesAuthenticatorCapability(t *testing.T) {
 	ctx := context.Background()
 	store := nonDiscoverableStore{MemoryStore: authenticator.NewMemoryStore()}
 	auth := authenticator.New(types.EmptyAAGUID(), store, authenticator.StaticUserValidation{})
-	c := New(auth)
+	c := New(NewCTAP2Backend(auth))
 	origin := mustURL(t, "https://example.com")
 	rpID := "example.com"
 	preferred := types.ResidentKeyPreferred
@@ -167,7 +167,7 @@ func TestRegisterResidentKeyPreferredUsesAuthenticatorCapability(t *testing.T) {
 }
 
 func TestRelatedOriginsFetcherAllowsDifferentRegistrableDomain(t *testing.T) {
-	c := New(authenticator.New(types.EmptyAAGUID(), nil, nil), WithRelatedOriginFetcher(staticRelatedFetcher{
+	c := New(NewCTAP2Backend(authenticator.New(types.EmptyAAGUID(), nil, nil)), WithRelatedOriginFetcher(staticRelatedFetcher{
 		origins: []string{"https://login.example.net"},
 		final:   mustURL(t, "https://example.com/.well-known/webauthn"),
 	}))
@@ -183,7 +183,7 @@ func TestRelatedOriginsFetcherAllowsDifferentRegistrableDomain(t *testing.T) {
 }
 
 func TestCustomTLDProviderIsUsed(t *testing.T) {
-	c := New(authenticator.New(types.EmptyAAGUID(), nil, nil), WithTLDProvider(staticTLDProvider{}))
+	c := New(NewCTAP2Backend(authenticator.New(types.EmptyAAGUID(), nil, nil)), WithTLDProvider(staticTLDProvider{}))
 	origin := mustURL(t, "https://service.example.internal")
 	rpID := "example.internal"
 	got, err := c.registrationRPID(context.Background(), origin, &rpID)
@@ -223,7 +223,7 @@ func TestAndroidAssetLinkValidationAndCeremony(t *testing.T) {
 		},
 	}}}
 	auth := authenticator.New(types.EmptyAAGUID(), authenticator.NewMemoryStore(), authenticator.StaticUserValidation{})
-	c := New(auth, WithAssetLinkFetcher(fetcher))
+	c := New(NewCTAP2Backend(auth), WithAssetLinkFetcher(fetcher))
 	rpID := "example.com"
 	created, err := c.RegisterAndroid(ctx, link, types.CredentialCreationOptions{
 		PublicKey: types.PublicKeyCredentialCreationOptions{

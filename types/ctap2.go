@@ -184,6 +184,7 @@ type Passkey struct {
 	User         PublicKeyCredentialUserEntity
 	PublicKey    Bytes
 	PrivateKey   Bytes
+	Algorithm    COSEAlgorithmIdentifier
 	SignCount    uint32
 	Discoverable bool
 	Transports   []AuthenticatorTransport
