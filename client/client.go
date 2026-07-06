@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/yashikota/passkey-go/authenticator"
 	"github.com/yashikota/passkey-go/publicsuffix"
 	"github.com/yashikota/passkey-go/types"
 )
@@ -20,7 +19,7 @@ const (
 )
 
 type Client struct {
-	authenticator                 *authenticator.Authenticator
+	backend                       AuthenticatorBackend
 	allowInsecureLocalhost        bool
 	userVerificationWhenPreferred bool
 	relatedOriginFetcher          RelatedOriginFetcher
@@ -50,9 +49,9 @@ func WithAssetLinkFetcher(fetcher AssetLinkFetcher) Option {
 	return func(c *Client) { c.assetLinkFetcher = fetcher }
 }
 
-func New(auth *authenticator.Authenticator, opts ...Option) *Client {
+func New(backend AuthenticatorBackend, opts ...Option) *Client {
 	c := &Client{
-		authenticator:                 auth,
+		backend:                       backend,
 		userVerificationWhenPreferred: true,
 		tldProvider:                   publicsuffix.NewProvider(),
 	}
@@ -62,11 +61,9 @@ func New(auth *authenticator.Authenticator, opts ...Option) *Client {
 	return c
 }
 
-func (c *Client) Authenticator() *authenticator.Authenticator { return c.authenticator }
-
 func (c *Client) Register(ctx context.Context, origin *url.URL, opts types.CredentialCreationOptions, data ClientData) (*types.CreatedPublicKeyCredential, error) {
-	if c.authenticator == nil {
-		return nil, types.NewWebAuthnError(types.WebAuthnErrorInvalidState, "authenticator is nil")
+	if c.backend == nil {
+		return nil, types.NewWebAuthnError(types.WebAuthnErrorInvalidState, "backend is nil")
 	}
 	if data == nil {
 		data = DefaultClientData{}
@@ -78,7 +75,7 @@ func (c *Client) Register(ctx context.Context, origin *url.URL, opts types.Crede
 	if err != nil {
 		return nil, err
 	}
-	authInfo, err := c.authenticator.GetInfo(ctx)
+	info, err := c.backend.GetInfo(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -92,46 +89,51 @@ func (c *Client) Register(ctx context.Context, origin *url.URL, opts types.Crede
 		clientDataHash = hash[:]
 	}
 	uv := wantsUserVerification(opts.PublicKey.AuthenticatorSelection, c.userVerificationWhenPreferred)
-	rk := wantsResidentKey(opts.PublicKey.AuthenticatorSelection, authInfo.Options.ResidentKey)
-	req := types.MakeCredentialRequest{
-		ClientDataHash:   clientDataHash,
-		RP:               types.PublicKeyCredentialRpEntity{ID: &rpID, Name: opts.PublicKey.RP.Name},
+	rk := wantsResidentKey(opts.PublicKey.AuthenticatorSelection, info.SupportsResidentKey)
+	params := RegistrationParams{
+		RPID:             rpID,
+		RPName:           opts.PublicKey.RP.Name,
 		User:             opts.PublicKey.User,
+		Challenge:        opts.PublicKey.Challenge,
+		Origin:           origin.String(),
+		ClientDataJSON:   clientDataJSON,
+		ClientDataHash:   clientDataHash,
 		PubKeyCredParams: opts.PublicKey.PubKeyCredParams,
 		ExcludeList:      opts.PublicKey.ExcludeCredentials,
+		ResidentKey:      rk,
+		UserPresence:     true,
+		UserVerification: uv,
 		Extensions:       registrationExtensions(opts.PublicKey.Extensions),
-		Options: types.MakeCredentialOptions{
-			ResidentKey:      rk,
-			UserPresence:     true,
-			UserVerification: uv,
-		},
 	}
-	resp, err := c.authenticator.MakeCredential(ctx, req)
+	result, err := c.backend.MakeCredential(ctx, params)
 	if err != nil {
 		return nil, err
 	}
+	finalClientDataJSON := clientDataJSON
+	if result.ClientDataJSON != nil {
+		finalClientDataJSON = result.ClientDataJSON
+	}
 	return &types.CreatedPublicKeyCredential{
-		ID:    base64.RawURLEncoding.EncodeToString(resp.CredentialID),
-		RawID: resp.CredentialID,
+		ID:    base64.RawURLEncoding.EncodeToString(result.CredentialID),
+		RawID: result.CredentialID,
 		Type:  types.PublicKeyCredentialTypePublicKey,
 		Response: types.AuthenticatorAttestationResponse{
-			ClientDataJSON:     clientDataJSON,
-			AttestationObject:  types.CBORAttestationObject(resp.Format, resp.AuthenticatorData, resp.AttestationStatement),
-			AuthenticatorData:  resp.AuthenticatorData,
-			PublicKey:          resp.PublicKey,
+			ClientDataJSON:     finalClientDataJSON,
+			AttestationObject:  types.CBORAttestationObject(result.Format, result.AuthenticatorData, result.AttestationStatement),
+			AuthenticatorData:  result.AuthenticatorData,
+			PublicKey:          result.PublicKey,
 			PublicKeyAlgorithm: types.COSEAlgES256,
-			Transports:         append([]types.AuthenticatorTransport(nil), c.authenticator.Transports()...),
+			Transports:         append([]types.AuthenticatorTransport(nil), c.backend.Transports()...),
 		},
 		AuthenticatorAttachment: ptr(types.AuthenticatorAttachmentPlatform),
-		ClientExtensionResults:  registrationExtensionOutputs(opts.PublicKey.Extensions, req.Options.ResidentKey, resp),
+		ClientExtensionResults:  registrationExtensionOutputs(opts.PublicKey.Extensions, rk, result),
 	}, nil
 }
 
 func (c *Client) Authenticate(ctx context.Context, origin *url.URL, opts types.CredentialRequestOptions, mediation *types.CredentialMediationRequirement) (*types.AuthenticatedPublicKeyCredential, error) {
-	if c.authenticator == nil {
-		return nil, types.NewWebAuthnError(types.WebAuthnErrorInvalidState, "authenticator is nil")
+	if c.backend == nil {
+		return nil, types.NewWebAuthnError(types.WebAuthnErrorInvalidState, "backend is nil")
 	}
-	_ = mediation
 	var cancel context.CancelFunc
 	ctx, cancel = ceremonyContext(ctx, opts.PublicKey.Timeout)
 	defer cancel()
@@ -144,42 +146,49 @@ func (c *Client) Authenticate(ctx context.Context, origin *url.URL, opts types.C
 		return nil, err
 	}
 	hash := sha256.Sum256(clientDataJSON)
-	req := types.GetAssertionRequest{
-		RPID:           rpID,
-		ClientDataHash: hash[:],
-		AllowList:      opts.PublicKey.AllowCredentials,
-		Extensions:     authenticationExtensions(opts.PublicKey.Extensions, opts.PublicKey.AllowCredentials),
-		Options: types.GetAssertionOptions{
-			UserPresence: true,
-			UserVerification: opts.PublicKey.UserVerification == types.UserVerificationRequired ||
-				(opts.PublicKey.UserVerification == types.UserVerificationPreferred && c.userVerificationWhenPreferred),
-		},
+	uv := opts.PublicKey.UserVerification == types.UserVerificationRequired ||
+		(opts.PublicKey.UserVerification == types.UserVerificationPreferred && c.userVerificationWhenPreferred)
+	params := AuthenticationParams{
+		RPID:             rpID,
+		Challenge:        opts.PublicKey.Challenge,
+		Origin:           origin.String(),
+		ClientDataJSON:   clientDataJSON,
+		ClientDataHash:   hash[:],
+		AllowList:        opts.PublicKey.AllowCredentials,
+		UserPresence:     true,
+		UserVerification: uv,
+		Extensions:       authenticationExtensions(opts.PublicKey.Extensions, opts.PublicKey.AllowCredentials),
 	}
-	resp, err := c.authenticator.GetAssertion(ctx, req)
+	applyMediation(&params, mediation)
+	result, err := c.backend.GetAssertion(ctx, params)
 	if err != nil {
 		return nil, err
 	}
-	if resp.Credential == nil {
+	if len(result.CredentialID) == 0 {
 		return nil, types.NewWebAuthnError(types.WebAuthnErrorUnknown, "authenticator did not return credential")
 	}
+	finalClientDataJSON := clientDataJSON
+	if result.ClientDataJSON != nil {
+		finalClientDataJSON = result.ClientDataJSON
+	}
 	return &types.AuthenticatedPublicKeyCredential{
-		ID:    base64.RawURLEncoding.EncodeToString(resp.Credential.ID),
-		RawID: resp.Credential.ID,
+		ID:    base64.RawURLEncoding.EncodeToString(result.CredentialID),
+		RawID: result.CredentialID,
 		Type:  types.PublicKeyCredentialTypePublicKey,
 		Response: types.AuthenticatorAssertionResponse{
-			ClientDataJSON:    clientDataJSON,
-			AuthenticatorData: resp.AuthenticatorData,
-			Signature:         resp.Signature,
-			UserHandle:        userHandle(resp.User),
+			ClientDataJSON:    finalClientDataJSON,
+			AuthenticatorData: result.AuthenticatorData,
+			Signature:         result.Signature,
+			UserHandle:        result.UserHandle,
 		},
 		AuthenticatorAttachment: ptr(types.AuthenticatorAttachmentPlatform),
-		ClientExtensionResults:  authenticationExtensionOutputs(resp),
+		ClientExtensionResults:  authenticationExtensionOutputsFromResult(result),
 	}, nil
 }
 
 func (c *Client) RegisterAndroid(ctx context.Context, link *UnverifiedAssetLink, opts types.CredentialCreationOptions, data ClientData) (*types.CreatedPublicKeyCredential, error) {
-	if c.authenticator == nil {
-		return nil, types.NewWebAuthnError(types.WebAuthnErrorInvalidState, "authenticator is nil")
+	if c.backend == nil {
+		return nil, types.NewWebAuthnError(types.WebAuthnErrorInvalidState, "backend is nil")
 	}
 	if data == nil {
 		data = DefaultClientData{}
@@ -194,7 +203,7 @@ func (c *Client) RegisterAndroid(ctx context.Context, link *UnverifiedAssetLink,
 	if err != nil {
 		return nil, err
 	}
-	authInfo, err := c.authenticator.GetInfo(ctx)
+	info, err := c.backend.GetInfo(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -208,46 +217,51 @@ func (c *Client) RegisterAndroid(ctx context.Context, link *UnverifiedAssetLink,
 		clientDataHash = hash[:]
 	}
 	uv := wantsUserVerification(opts.PublicKey.AuthenticatorSelection, c.userVerificationWhenPreferred)
-	rk := wantsResidentKey(opts.PublicKey.AuthenticatorSelection, authInfo.Options.ResidentKey)
-	req := types.MakeCredentialRequest{
-		ClientDataHash:   clientDataHash,
-		RP:               types.PublicKeyCredentialRpEntity{ID: &rpID, Name: opts.PublicKey.RP.Name},
+	rk := wantsResidentKey(opts.PublicKey.AuthenticatorSelection, info.SupportsResidentKey)
+	params := RegistrationParams{
+		RPID:             rpID,
+		RPName:           opts.PublicKey.RP.Name,
 		User:             opts.PublicKey.User,
+		Challenge:        opts.PublicKey.Challenge,
+		Origin:           link.Origin(),
+		ClientDataJSON:   clientDataJSON,
+		ClientDataHash:   clientDataHash,
 		PubKeyCredParams: opts.PublicKey.PubKeyCredParams,
 		ExcludeList:      opts.PublicKey.ExcludeCredentials,
+		ResidentKey:      rk,
+		UserPresence:     true,
+		UserVerification: uv,
 		Extensions:       registrationExtensions(opts.PublicKey.Extensions),
-		Options: types.MakeCredentialOptions{
-			ResidentKey:      rk,
-			UserPresence:     true,
-			UserVerification: uv,
-		},
 	}
-	resp, err := c.authenticator.MakeCredential(ctx, req)
+	result, err := c.backend.MakeCredential(ctx, params)
 	if err != nil {
 		return nil, err
 	}
+	finalClientDataJSON := clientDataJSON
+	if result.ClientDataJSON != nil {
+		finalClientDataJSON = result.ClientDataJSON
+	}
 	return &types.CreatedPublicKeyCredential{
-		ID:    base64.RawURLEncoding.EncodeToString(resp.CredentialID),
-		RawID: resp.CredentialID,
+		ID:    base64.RawURLEncoding.EncodeToString(result.CredentialID),
+		RawID: result.CredentialID,
 		Type:  types.PublicKeyCredentialTypePublicKey,
 		Response: types.AuthenticatorAttestationResponse{
-			ClientDataJSON:     clientDataJSON,
-			AttestationObject:  types.CBORAttestationObject(resp.Format, resp.AuthenticatorData, resp.AttestationStatement),
-			AuthenticatorData:  resp.AuthenticatorData,
-			PublicKey:          resp.PublicKey,
+			ClientDataJSON:     finalClientDataJSON,
+			AttestationObject:  types.CBORAttestationObject(result.Format, result.AuthenticatorData, result.AttestationStatement),
+			AuthenticatorData:  result.AuthenticatorData,
+			PublicKey:          result.PublicKey,
 			PublicKeyAlgorithm: types.COSEAlgES256,
-			Transports:         append([]types.AuthenticatorTransport(nil), c.authenticator.Transports()...),
+			Transports:         append([]types.AuthenticatorTransport(nil), c.backend.Transports()...),
 		},
 		AuthenticatorAttachment: ptr(types.AuthenticatorAttachmentPlatform),
-		ClientExtensionResults:  registrationExtensionOutputs(opts.PublicKey.Extensions, req.Options.ResidentKey, resp),
+		ClientExtensionResults:  registrationExtensionOutputs(opts.PublicKey.Extensions, rk, result),
 	}, nil
 }
 
 func (c *Client) AuthenticateAndroid(ctx context.Context, link *UnverifiedAssetLink, opts types.CredentialRequestOptions, mediation *types.CredentialMediationRequirement) (*types.AuthenticatedPublicKeyCredential, error) {
-	if c.authenticator == nil {
-		return nil, types.NewWebAuthnError(types.WebAuthnErrorInvalidState, "authenticator is nil")
+	if c.backend == nil {
+		return nil, types.NewWebAuthnError(types.WebAuthnErrorInvalidState, "backend is nil")
 	}
-	_ = mediation
 	var cancel context.CancelFunc
 	ctx, cancel = ceremonyContext(ctx, opts.PublicKey.Timeout)
 	defer cancel()
@@ -263,37 +277,65 @@ func (c *Client) AuthenticateAndroid(ctx context.Context, link *UnverifiedAssetL
 		return nil, err
 	}
 	hash := sha256.Sum256(clientDataJSON)
-	req := types.GetAssertionRequest{
-		RPID:           rpID,
-		ClientDataHash: hash[:],
-		AllowList:      opts.PublicKey.AllowCredentials,
-		Extensions:     authenticationExtensions(opts.PublicKey.Extensions, opts.PublicKey.AllowCredentials),
-		Options: types.GetAssertionOptions{
-			UserPresence: true,
-			UserVerification: opts.PublicKey.UserVerification == types.UserVerificationRequired ||
-				(opts.PublicKey.UserVerification == types.UserVerificationPreferred && c.userVerificationWhenPreferred),
-		},
+	uv := opts.PublicKey.UserVerification == types.UserVerificationRequired ||
+		(opts.PublicKey.UserVerification == types.UserVerificationPreferred && c.userVerificationWhenPreferred)
+	params := AuthenticationParams{
+		RPID:             rpID,
+		Challenge:        opts.PublicKey.Challenge,
+		Origin:           link.Origin(),
+		ClientDataJSON:   clientDataJSON,
+		ClientDataHash:   hash[:],
+		AllowList:        opts.PublicKey.AllowCredentials,
+		UserPresence:     true,
+		UserVerification: uv,
+		Extensions:       authenticationExtensions(opts.PublicKey.Extensions, opts.PublicKey.AllowCredentials),
 	}
-	resp, err := c.authenticator.GetAssertion(ctx, req)
+	applyMediation(&params, mediation)
+	result, err := c.backend.GetAssertion(ctx, params)
 	if err != nil {
 		return nil, err
 	}
-	if resp.Credential == nil {
+	if len(result.CredentialID) == 0 {
 		return nil, types.NewWebAuthnError(types.WebAuthnErrorUnknown, "authenticator did not return credential")
 	}
+	finalClientDataJSON := clientDataJSON
+	if result.ClientDataJSON != nil {
+		finalClientDataJSON = result.ClientDataJSON
+	}
 	return &types.AuthenticatedPublicKeyCredential{
-		ID:    base64.RawURLEncoding.EncodeToString(resp.Credential.ID),
-		RawID: resp.Credential.ID,
+		ID:    base64.RawURLEncoding.EncodeToString(result.CredentialID),
+		RawID: result.CredentialID,
 		Type:  types.PublicKeyCredentialTypePublicKey,
 		Response: types.AuthenticatorAssertionResponse{
-			ClientDataJSON:    clientDataJSON,
-			AuthenticatorData: resp.AuthenticatorData,
-			Signature:         resp.Signature,
-			UserHandle:        userHandle(resp.User),
+			ClientDataJSON:    finalClientDataJSON,
+			AuthenticatorData: result.AuthenticatorData,
+			Signature:         result.Signature,
+			UserHandle:        result.UserHandle,
 		},
 		AuthenticatorAttachment: ptr(types.AuthenticatorAttachmentPlatform),
-		ClientExtensionResults:  authenticationExtensionOutputs(resp),
+		ClientExtensionResults:  authenticationExtensionOutputsFromResult(result),
 	}, nil
+}
+
+// applyMediation applies CredentialMediationRequirement semantics to authentication params.
+func applyMediation(params *AuthenticationParams, mediation *types.CredentialMediationRequirement) {
+	med := types.CredentialMediationOptional
+	if mediation != nil {
+		med = *mediation
+	}
+	switch med {
+	case types.CredentialMediationSilent:
+		// No user interaction allowed: disable UP and UV.
+		params.UserPresence = false
+		params.UserVerification = false
+	case types.CredentialMediationConditional:
+		// Passkey autofill: only discoverable credentials, empty allowList.
+		params.AllowList = nil
+	case types.CredentialMediationRequired:
+		// Always show UI (standard behavior, UserPresence already true).
+	case types.CredentialMediationOptional:
+		// Default behavior, no changes.
+	}
 }
 
 func (c *Client) registrationRPID(ctx context.Context, origin *url.URL, requested *string) (string, error) {
@@ -389,13 +431,6 @@ func wantsUserVerification(sel *types.AuthenticatorSelectionCriteria, preferredE
 		(*sel.UserVerification == types.UserVerificationPreferred && preferredEnabled)
 }
 
-func userHandle(user *types.PublicKeyCredentialUserEntity) types.Bytes {
-	if user == nil {
-		return nil
-	}
-	return user.ID
-}
-
 func ceremonyContext(parent context.Context, timeout *uint32) (context.Context, context.CancelFunc) {
 	ms := minCeremonyTimeout
 	if timeout != nil {
@@ -488,7 +523,7 @@ func authenticatorPRFValues(in types.AuthenticationExtensionsPRFValues) *types.A
 	return &types.AuthenticatorPRFValues{First: first, Second: second}
 }
 
-func registrationExtensionOutputs(in *types.AuthenticationExtensionsClientInputs, rk bool, resp *types.MakeCredentialResponse) types.AuthenticationExtensionsClientOutputs {
+func registrationExtensionOutputs(in *types.AuthenticationExtensionsClientInputs, rk bool, result *RegistrationResult) types.AuthenticationExtensionsClientOutputs {
 	var out types.AuthenticationExtensionsClientOutputs
 	if in == nil {
 		return out
@@ -499,23 +534,23 @@ func registrationExtensionOutputs(in *types.AuthenticationExtensionsClientInputs
 	if in.PRF != nil || in.PRFAlreadyHashed != nil {
 		enabled := true
 		out.PRF = &types.AuthenticationExtensionsPRFOutputs{Enabled: &enabled}
-		if resp != nil && resp.UnsignedExtensionOutputs != nil && resp.UnsignedExtensionOutputs.PRF != nil {
-			out.PRF.Enabled = &resp.UnsignedExtensionOutputs.PRF.Enabled
-			if resp.UnsignedExtensionOutputs.PRF.Results != nil {
-				out.PRF.Results = webauthnPRFValues(*resp.UnsignedExtensionOutputs.PRF.Results)
+		if result != nil && result.UnsignedExtensionOutputs != nil && result.UnsignedExtensionOutputs.PRF != nil {
+			out.PRF.Enabled = &result.UnsignedExtensionOutputs.PRF.Enabled
+			if result.UnsignedExtensionOutputs.PRF.Results != nil {
+				out.PRF.Results = webauthnPRFValues(*result.UnsignedExtensionOutputs.PRF.Results)
 			}
 		}
 	}
 	return out
 }
 
-func authenticationExtensionOutputs(resp *types.GetAssertionResponse) types.AuthenticationExtensionsClientOutputs {
+func authenticationExtensionOutputsFromResult(result *AuthenticationResult) types.AuthenticationExtensionsClientOutputs {
 	var out types.AuthenticationExtensionsClientOutputs
-	if resp == nil || resp.UnsignedExtensionOutputs == nil || resp.UnsignedExtensionOutputs.PRF == nil {
+	if result == nil || result.UnsignedExtensionOutputs == nil || result.UnsignedExtensionOutputs.PRF == nil {
 		return out
 	}
 	out.PRF = &types.AuthenticationExtensionsPRFOutputs{
-		Results: webauthnPRFValues(resp.UnsignedExtensionOutputs.PRF.Results),
+		Results: webauthnPRFValues(result.UnsignedExtensionOutputs.PRF.Results),
 	}
 	return out
 }

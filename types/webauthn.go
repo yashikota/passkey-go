@@ -6,7 +6,11 @@ const PublicKeyCredentialTypePublicKey PublicKeyCredentialType = "public-key"
 
 type COSEAlgorithmIdentifier int
 
-const COSEAlgES256 COSEAlgorithmIdentifier = -7
+const (
+	COSEAlgES256  COSEAlgorithmIdentifier = -7
+	COSEAlgEdDSA  COSEAlgorithmIdentifier = -8
+	COSEAlgRS256  COSEAlgorithmIdentifier = -257
+)
 
 type AuthenticatorTransport string
 

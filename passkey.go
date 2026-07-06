@@ -8,5 +8,5 @@ import (
 
 func NewMemoryClient() *client.Client {
 	auth := authenticator.New(types.EmptyAAGUID(), authenticator.NewMemoryStore(), authenticator.StaticUserValidation{})
-	return client.New(auth, client.AllowsInsecureLocalhost(true))
+	return client.New(client.NewCTAP2Backend(auth), client.AllowsInsecureLocalhost(true))
 }

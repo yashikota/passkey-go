@@ -2,6 +2,7 @@ package types
 
 import (
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
@@ -55,6 +56,50 @@ func COSEEncodeES256PublicKey(pub *ecdsa.PublicKey) Bytes {
 		{key: int64(-1), value: int64(1)}, // crv: P-256
 		{key: int64(-2), value: Bytes(x)}, // x
 		{key: int64(-3), value: Bytes(y)}, // y
+	}
+	return m.bytes()
+}
+
+// GenerateEd25519Key generates an Ed25519 key pair.
+// Returns the private key, DER-encoded private key bytes, and COSE-encoded public key bytes.
+func GenerateEd25519Key() (ed25519.PrivateKey, Bytes, Bytes, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	privDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return priv, privDER, COSEEncodeOKPPublicKey(pub), nil
+}
+
+func ParseEd25519PrivateKey(data []byte) (ed25519.PrivateKey, error) {
+	key, err := x509.ParsePKCS8PrivateKey(data)
+	if err != nil {
+		return nil, err
+	}
+	priv, ok := key.(ed25519.PrivateKey)
+	if !ok {
+		return nil, errors.New("not an Ed25519 private key")
+	}
+	return priv, nil
+}
+
+func SignEdDSA(key ed25519.PrivateKey, parts ...[]byte) (Bytes, error) {
+	var msg []byte
+	for _, part := range parts {
+		msg = append(msg, part...)
+	}
+	return ed25519.Sign(key, msg), nil
+}
+
+func COSEEncodeOKPPublicKey(pub ed25519.PublicKey) Bytes {
+	m := cborMap{
+		{key: int64(1), value: int64(1)},  // kty: OKP
+		{key: int64(3), value: int64(-8)}, // alg: EdDSA
+		{key: int64(-1), value: int64(6)}, // crv: Ed25519
+		{key: int64(-2), value: Bytes(pub)}, // x: public key
 	}
 	return m.bytes()
 }
